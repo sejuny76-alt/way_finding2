@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    
+    <!-- PWA 지원을 위한 메니페스트 및 테마 컬러 -->
+    <link rel="manifest" href="./manifest.json">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="apple-touch-icon" href="https://api.iconify.design/lucide:map-pin.svg?color=%230f172a">
+    
+    <title>26 건축계획특론 현장조사</title>
+    
+    <!-- 필수 라이브러리 로드 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- 엑셀 추출 및 파일 저장을 위한 라이브러리 (exceljs & file-saver) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.3.0/exceljs.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Pretendard:wght@400;600;800&display=swap');
+        body { 
+            font-family: 'Pretendard', sans-serif; 
+            background-color: #f8fafc; 
+            margin: 0; padding: 0;
+            -webkit-tap-highlight-color: transparent;
+            word-break: keep-all;
+        }
+        .safe-area-bottom { padding-bottom: env(safe-area-inset-bottom); }
+        /* 모바일 입력창 확대 방지 */
+        input, textarea, select { font-size: 16px !important; }
+        /* 썸네일 이미지 가로세로 비율 유지 */
+        .img-container { aspect-ratio: 4 / 3; overflow: hidden; border-radius: 12px; }
+        
+        /* 설치 프롬프트 팝업 스타일 */
+        .install-prompt {
+            position: fixed;
+            bottom: 80px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 90%;
+            background: white;
+            padding: 16px;
+            border-radius: 16px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.1);
+            z-index: 100;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script>
+        // 서비스 워커 등록 (PWA)
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./sw.js').then(registration => {
+                    console.log('SW registered: ', registration);
+                }).catch(registrationError => {
+                    console.log('SW registration failed: ', registrationError);
+                });
+            });
+        }
+
+        const { useState, useEffect, createElement: h } = React;
+
+        const App = () => {
+            const [view, setView] = useState('form'); 
+            const [reports, setReports] = useState([]);
+            const [editingId, setEditingId] = useState(null);
+            const [categories] = useState(['통로(Path)', '모서리(Edge)', '구역(District)', '결절점(Node)', '랜드마크(Landmark)', '간판_방향', '간판_안내', '간판_설명', '기타']);
+            
+            const catColors = {
+                '통로(Path)': { active: 'bg-gradient-to-r from-emerald-500 to-emerald-600 text-white', badge: 'bg-emerald-100 text-emerald-800' },
+                '모서리(Edge)': { active: 'bg-gradient-to-r from-amber-500 to-amber-600 text-white', badge: 'bg-amber-100 text-amber-800' },
+                '구역(District)': { active: 'bg-gradient-to-r from-purple-500 to-purple-600 text-white', badge: 'bg-purple-100 text-purple-800' },
+                '결절점(Node)': { active: 'bg-gradient-to-r from-rose-500 to-rose-600 text-white', badge: 'bg-rose-100 text-rose-800' },
+                '랜드마크(Landmark)': { active: 'bg-gradient-to-r from-blue-500 to-blue-600 text-white', badge: 'bg-blue-100 text-blue-800' },
+                '간판_방향': { active: 'bg-gradient-to-r from-cyan-500 to-cyan-600 text-white', badge: 'bg-cyan-100 text-cyan-800' },
+                '간판_안내': { active: 'bg-gradient-to-r from-teal-500 to-teal-600 text-white', badge: 'bg-teal-100 text-teal-800' },
+                '간판_설명': { active: 'bg-gradient-to-r from-indigo-500 to-indigo-600 text-white', badge: 'bg-indigo-100 text-indigo-800' },
+                '기타': { active: 'bg-gradient-to-r from-slate-500 to-slate-600 text-white', badge: 'bg-slate-200 text-slate-800' }
+            };
+            
+            const [deferredPrompt, setDeferredPrompt] = useState(null);
+            const [showInstallPrompt, setShowInstallPrompt] = useState(false);
+
+            const initialForm = {
+                siteName: '', date: new Date().toISOString().split('T')[0], surveyor: '',
+                buildingName: '', floor: '1F', category: '통로(Path)', locationDesc: '', description: '', photoPreview: null
+            };
+            const [formData, setFormData] = useState(initialForm);
+
+            useEffect(() => {
+                const saved = localStorage.getItem('field_survey_data');
+                if (saved) {
+                    try { setReports(JSON.parse(saved)); } catch (e) { console.error(e); }
+                }
+                window.addEventListener('beforeinstallprompt', (e) => {
+                    e.preventDefault();
+                    setDeferredPrompt(e);
+                    if (!window.matchMedia('(display-mode: standalone)').matches) setShowInstallPrompt(true);
+                });
+                setTimeout(() => lucide.createIcons(), 500);
+            }, []);
+
+            useEffect(() => {
+                lucide.createIcons();
+            }, [view, reports, formData.photoPreview, showInstallPrompt]);
+
+            const installApp = async () => {
+                if (deferredPrompt) {
+                    deferredPrompt.prompt();
+                    const { outcome } = await deferredPrompt.userChoice;
+                    if (outcome === 'accepted') { setDeferredPrompt(null); setShowInstallPrompt(false); }
+                }
+            };
+
+            const handlePhoto = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        const ctx = canvas.getContext('2d');
+                        
+                        const MAX_WIDTH = 800;
+                        let width = img.width;
+                        let height = img.height;
+
+                        if (width > MAX_WIDTH) { height *= MAX_WIDTH / width; width = MAX_WIDTH; }
+
+                        canvas.width = width; canvas.height = height;
+                        ctx.drawImage(img, 0, 0, width, height);
+
+                        const thumbnail = canvas.toDataURL('image/jpeg', 0.7);
+                        setFormData(prev => ({ ...prev, photoPreview: thumbnail }));
+
+                        // 자동 다운로드 로직 (갤러리 저장용)
+                        try {
+                            const byteString = atob(thumbnail.split(',')[1]);
+                            const mimeString = thumbnail.split(',')[0].split(':')[1].split(';')[0];
+                            const ab = new ArrayBuffer(byteString.length);
+                            const ia = new Uint8Array(ab);
+                            for (let i = 0; i < byteString.length; i++) {
+                                ia[i] = byteString.charCodeAt(i);
+                            }
+                            const blob = new Blob([ab], {type: mimeString});
+                            const fileName = `현장사진_${formData.siteName || '미지정'}_${new Date().getTime()}.jpg`;
+                            saveAs(blob, fileName);
+                        } catch (err) {
+                            console.error('자동 저장 실패', err);
+                        }
+                    };
+                    img.src = event.target.result;
+                };
+                reader.readAsDataURL(file);
+            };
+
+            const saveReport = (e) => {
+                e.preventDefault();
+                if (!formData.siteName) return alert('현장 이름을 입력해주세요.');
+
+                let updatedReports;
+                if (editingId) {
+                    updatedReports = reports.map(r => r.id === editingId ? { ...formData, id: editingId } : r);
+                    setEditingId(null);
+                } else {
+                    const newReport = { ...formData, id: Date.now() };
+                    updatedReports = [newReport, ...reports];
+                }
+                
+                setReports(updatedReports);
+                localStorage.setItem('field_survey_data', JSON.stringify(updatedReports));
+                
+                setFormData({ ...initialForm, siteName: formData.siteName, surveyor: formData.surveyor, date: formData.date });
+                setView('list');
+            };
+
+            const exportToExcel = async () => {
+                if (reports.length === 0) return alert('내보낼 데이터가 없습니다.');
+                try {
+                    const workbook = new ExcelJS.Workbook();
+                    const worksheet = workbook.addWorksheet("현장조사기록");
+
+                    worksheet.columns = [
+                        { header: '순번', key: 'no', width: 8 }, { header: '날짜', key: 'date', width: 15 },
+                        { header: '현장명', key: 'siteName', width: 20 }, { header: '조사자', key: 'surveyor', width: 12 },
+                        { header: '카테고리', key: 'category', width: 15 }, { header: '건물/층', key: 'building', width: 15 },
+                        { header: '상세위치', key: 'locationDesc', width: 30 }, { header: '조사내용', key: 'description', width: 40 },
+                        { header: '사진', key: 'photo', width: 25 }
+                    ];
+                    worksheet.getRow(1).font = { bold: true };
+                    worksheet.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
+
+                    const reversedReports = [...reports].reverse();
+                    reversedReports.forEach((r, index) => {
+                        const rowNumber = index + 2;
+                        const row = worksheet.addRow({
+                            no: index + 1, date: r.date, siteName: r.siteName, surveyor: r.surveyor,
+                            category: r.category, building: `${r.buildingName || ''} / ${r.floor}`,
+                            locationDesc: r.locationDesc, description: r.description
+                        });
+                        row.alignment = { vertical: 'middle', wrapText: true };
+                        if (r.photoPreview) {
+                            row.height = 100;
+                            const base64Data = r.photoPreview.split(';base64,').pop();
+                            const imageId = workbook.addImage({ base64: base64Data, extension: 'jpeg' });
+                            worksheet.addImage(imageId, { tl: { col: 8, row: rowNumber - 1 }, br: { col: 9, row: rowNumber } });
+                        } else {
+                            row.height = 30;
+                        }
+                    });
+
+                    const buffer = await workbook.xlsx.writeBuffer();
+                    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                    saveAs(blob, `현장조사기록_${new Date().toISOString().split('T')[0]}.xlsx`);
+                } catch (error) {
+                    alert("엑셀 파일을 만드는 중 오류가 발생했습니다.");
+                }
+            };
+
+            const editReport = (report) => { setFormData(report); setEditingId(report.id); setView('form'); };
+            const deleteReport = (id) => {
+                if (confirm('이 기록을 삭제하시겠습니까?')) {
+                    const filtered = reports.filter(r => r.id !== id);
+                    setReports(filtered); localStorage.setItem('field_survey_data', JSON.stringify(filtered));
+                }
+            };
+
+            const Icon = (name, className = "w-6 h-6") => h('span', { 
+                style: { display: 'contents' },
+                dangerouslySetInnerHTML: { __html: `<i data-lucide="${name}" class="${className}"></i>` }
+            });
+
+            return h('div', { className: 'max-w-md mx-auto min-h-screen bg-slate-100 shadow-xl relative pb-24' },
+                h('header', { className: 'bg-gradient-to-r from-slate-800 to-slate-900 text-white p-4 sticky top-0 z-50 flex justify-between items-center shadow-lg' },
+                    h('h1', { className: 'font-extrabold text-lg tracking-tight' }, '현장 조사 시스템'),
+                    view === 'list' && h('button', { onClick: exportToExcel, className: 'bg-white text-slate-800 text-xs font-bold px-3 py-1.5 rounded-md flex items-center gap-1 active:scale-95' }, Icon('file-spreadsheet', 'w-3 h-3'), '엑셀 추출')
+                ),
+
+                showInstallPrompt && h('div', { className: 'install-prompt' },
+                    h('div', { className: 'flex items-center gap-3' },
+                        h('div', { className: 'bg-blue-100 p-2 rounded-full text-blue-600' }, Icon('smartphone', 'w-5 h-5')),
+                        h('div', null, h('p', { className: 'text-sm font-bold text-slate-900' }, '앱으로 설치하기'), h('p', { className: 'text-xs text-slate-600' }, '홈 화면에 추가하여 빠르게 실행하세요.'))
+                    ),
+                    h('button', { onClick: installApp, className: 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-xs font-bold px-4 py-2 rounded-lg active:scale-95' }, '설치')
+                ),
+
+                h('main', { className: 'p-3' },
+                    view === 'form' ? 
+                    h('form', { onSubmit: saveReport, className: 'space-y-3' },
+                        h('div', { className: 'bg-white p-3.5 rounded-xl border-2 border-slate-300 shadow-sm space-y-2.5' },
+                            h('div', { className: 'flex gap-2' },
+                                h('div', { className: 'flex-1' }, 
+                                    h('label', { className: 'text-xs font-bold text-slate-700 ml-1' }, '현장 이름'),
+                                    h('input', { required: true, value: formData.siteName, onChange: e => setFormData({...formData, siteName: e.target.value}), placeholder: '현장 이름 입력', className: 'w-full p-2.5 mt-1 bg-slate-50 border border-slate-300 rounded-lg outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 focus:bg-white transition-all' })
+                                ),
+                                h('div', { className: 'w-24' }, 
+                                    h('label', { className: 'text-xs font-bold text-slate-700 ml-1' }, '조사자'),
+                                    h('input', { value: formData.surveyor, onChange: e => setFormData({...formData, surveyor: e.target.value}), placeholder: '이름', className: 'w-full p-2.5 mt-1 bg-slate-50 border border-slate-300 rounded-lg outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 focus:bg-white transition-all' })
+                                )
+                            ),
+                            h('div', { className: 'flex gap-2' },
+                                h('div', { className: 'flex-1' },
+                                    h('label', { className: 'text-xs font-bold text-slate-700 ml-1' }, '조사 날짜'),
+                                    h('input', { type: 'date', value: formData.date, onChange: e => setFormData({...formData, date: e.target.value}), className: 'w-full p-2.5 mt-1 bg-slate-50 border border-slate-300 rounded-lg outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 focus:bg-white transition-all' })
+                                ),
+                                h('div', { className: 'w-24' },
+                                    h('label', { className: 'text-xs font-bold text-slate-700 ml-1' }, '층수'),
+                                    h('select', { value: formData.floor, onChange: e => setFormData({...formData, floor: e.target.value}), className: 'w-full p-2.5 mt-1 bg-slate-50 border border-slate-300 rounded-lg outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 focus:bg-white transition-all' },
+                                        ['B1', '1F', '2F', '3F', '4F', '5F', '옥상', '외부'].map(f => h('option', { key: f, value: f }, f))
+                                    )
+                                )
+                            ),
+                            h('div', { className: 'w-full' },
+                                h('label', { className: 'text-xs font-bold text-slate-700 ml-1' }, '상세 위치 설명'),
+                                h('input', { required: true, value: formData.locationDesc, onChange: e => setFormData({...formData, locationDesc: e.target.value}), placeholder: '예: 정문 앞 횡단보도', className: 'w-full p-2.5 mt-1 bg-slate-50 border border-slate-300 rounded-lg outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 focus:bg-white transition-all' })
+                            )
+                        ),
+                        
+                        h('div', { className: 'flex flex-wrap gap-1.5' },
+                            categories.map(c => h('button', { 
+                                key: c, type: 'button', onClick: () => setFormData({...formData, category: c}), 
+                                className: `px-3 py-2 rounded-lg text-[13px] font-extrabold border-2 transition-all ${formData.category === c ? catColors[c].active + ' border-transparent shadow-md' : 'bg-white text-slate-700 border-slate-300'}` 
+                            }, c))
+                        ),
+
+                        h('div', { className: 'relative' },
+                            h('div', { className: 'img-container border-4 border-dashed border-slate-300 bg-white flex flex-col items-center justify-center relative transition-colors active:bg-slate-50' },
+                                formData.photoPreview ? 
+                                h('img', { src: formData.photoPreview, className: 'w-full h-full object-cover' }) : 
+                                [
+                                    Icon('camera', 'w-12 h-12 text-slate-400'),
+                                    h('p', { className: 'text-slate-700 text-sm mt-3 font-extrabold' }, '여기를 터치하여 현장 사진 촬영')
+                                ]
+                            ),
+                            h('input', { type: 'file', accept: 'image/*', capture: 'environment', onChange: handlePhoto, className: 'absolute inset-0 opacity-0 cursor-pointer' })
+                        ),
+
+                        h('textarea', { 
+                            placeholder: '조사 내용을 상세히 적어주세요...', rows: 3, 
+                            value: formData.description, onChange: e => setFormData({...formData, description: e.target.value}), 
+                            className: 'w-full p-3.5 bg-white border-2 border-slate-300 rounded-xl outline-none font-bold text-slate-900 focus:ring-2 focus:ring-slate-800 transition-all' 
+                        }),
+
+                        editingId ? 
+                        h('div', { className: 'flex gap-2' },
+                            h('button', { type: 'button', onClick: () => { setEditingId(null); setFormData({ ...initialForm, siteName: formData.siteName, surveyor: formData.surveyor, date: formData.date }); setView('list'); }, className: 'w-1/3 py-3.5 bg-slate-300 text-slate-800 rounded-xl font-extrabold text-lg active:scale-95 transition-transform' }, '취소'),
+                            h('button', { type: 'submit', className: 'w-2/3 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 text-white rounded-xl font-extrabold text-lg shadow-lg active:scale-95 transition-transform' }, '수정 완료')
+                        ) :
+                        h('button', { type: 'submit', className: 'w-full py-3.5 bg-slate-900 text-white rounded-xl font-extrabold text-lg shadow-lg active:scale-95 transition-transform' }, '기록 저장하기')
+                    ) : 
+                    h('div', { className: 'space-y-3' },
+                        reports.length === 0 ? 
+                        h('div', { className: 'py-20 text-center text-slate-400' }, Icon('folder-open', 'w-16 h-16 mx-auto mb-4'), h('p', {className: 'font-bold'}, '저장된 현장 기록이 없습니다.')) :
+                        reports.map(r => h('div', { key: r.id, className: 'bg-white border-2 border-slate-200 rounded-xl shadow-sm overflow-hidden flex p-2.5 gap-3' },
+                            r.photoPreview && h('div', { className: 'w-24 h-24 shrink-0 rounded-lg overflow-hidden bg-slate-100 border border-slate-200' }, 
+                                h('img', { src: r.photoPreview, className: 'w-full h-full object-cover' })
+                            ),
+                            h('div', { className: 'flex-1 min-w-0 flex flex-col justify-between py-0.5' },
+                                h('div', { className: 'flex justify-between items-start mb-1' },
+                                    h('span', { className: `text-[11px] font-extrabold px-2 py-1 rounded-md ${catColors[r.category]?.badge || 'bg-slate-100 text-slate-800'}` }, r.category),
+                                    h('div', { className: 'flex gap-2' },
+                                        h('button', { onClick: () => editReport(r), className: 'text-slate-400 hover:text-blue-600 p-1 bg-slate-50 rounded-md active:bg-slate-200' }, Icon('edit', 'w-3.5 h-3.5')),
+                                        h('button', { onClick: () => deleteReport(r.id), className: 'text-slate-400 hover:text-red-600 p-1 bg-slate-50 rounded-md active:bg-slate-200' }, Icon('trash-2', 'w-3.5 h-3.5'))
+                                    )
+                                ),
+                                h('h3', { className: 'font-extrabold text-slate-900 text-[15px] truncate' }, r.siteName),
+                                h('p', { className: 'text-xs font-bold text-slate-500 truncate flex items-center gap-1 mt-0.5' }, Icon('map-pin', 'w-3 h-3'), r.locationDesc),
+                                h('div', { className: 'mt-1 text-[11px] font-bold text-slate-400 flex justify-between' },
+                                    h('span', null, `${r.buildingName||''} ${r.floor}`.trim()),
+                                    h('span', null, `${r.surveyor} | ${r.date.slice(5)}`)
+                                )
+                            )
+                        ))
+                    )
+                ),
+
+                h('nav', { className: 'fixed bottom-0 left-0 right-0 bg-white border-t-2 border-slate-200 p-3 flex justify-around items-center safe-area-bottom z-50' },
+                    h('button', { onClick: () => setView('form'), className: `flex flex-col items-center gap-1.5 w-20 ${view === 'form' ? 'text-slate-900' : 'text-slate-400'}` }, Icon('plus-circle', 'w-6 h-6'), h('span', { className: 'text-[11px] font-extrabold' }, '조사입력')),
+                    h('button', { onClick: () => setView('list'), className: `flex flex-col items-center gap-1.5 w-20 ${view === 'list' ? 'text-slate-900' : 'text-slate-400'}` }, Icon('list', 'w-6 h-6'), h('span', { className: 'text-[11px] font-extrabold' }, '기록목록'))
+                )
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(h(App));
+    </script>
+</body>
+</html>
